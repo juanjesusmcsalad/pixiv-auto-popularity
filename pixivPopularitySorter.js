@@ -52,10 +52,10 @@
     let hiddenNavs = [];
     let activeNativeSection = null;
     let renderObserver = null;
-    let rateLimitUntil = 0;
 
-    const SEARCH_CONCURRENCY = 5;
-    const COUNT_CONCURRENCY = 12;
+    const SEARCH_CONCURRENCY = 4;
+    const COUNT_CONCURRENCY_DURING_SEARCH = 6;
+    const COUNT_CONCURRENCY = 10;
     const RENDER_BATCH_SIZE = 120;
     const WALL_CONTAINER_ID = 'pixiv-ranked-popularity-wall';
     const FLOAT_WIDGET_ID = 'pixiv-rank-float-widget';
@@ -132,7 +132,6 @@
             metricCache.delete(metricCache.keys().next().value);
         }
         metricCache.set(key, { likes: counts.likes, bookmarks: counts.bookmarks, ts: Date.now() });
-        flushCacheToStorage(false);
     }
 
     // Scoped premium teaser hiding + fast, CSP-safe card styling (with content-visibility)
@@ -321,7 +320,7 @@
         return best;
     }
 
-    // Abort-aware delay helper & shared 429 rate-limit gate
+    // Abort-aware delay helper
     function sleep(ms, signal) {
         if (ms <= 0 || signal?.aborted) return Promise.resolve();
         return new Promise(resolve => {
@@ -335,26 +334,6 @@
             }, ms);
             signal?.addEventListener('abort', onAbort, { once: true });
         });
-    }
-
-    async function waitForRateLimit(signal) {
-        while (!signal.aborted) {
-            const remaining = rateLimitUntil - Date.now();
-            if (remaining <= 0) return;
-            await sleep(remaining, signal);
-        }
-    }
-
-    function applyRateLimitBackoff(res, baseMs, attempt) {
-        let delay = baseMs * (attempt + 1);
-        const retryAfter = res?.headers?.get('Retry-After');
-        if (retryAfter) {
-            const sec = Number(retryAfter);
-            if (!Number.isNaN(sec) && sec > 0) delay = Math.max(delay, sec * 1000);
-        }
-        const jitter = Math.floor(Math.random() * 250);
-        rateLimitUntil = Math.max(rateLimitUntil, Date.now() + delay + jitter);
-        return delay + jitter;
     }
 
     function isValidArtwork(it) {
@@ -417,14 +396,11 @@
 
         for (let attempt = 0; attempt < 3; attempt++) {
             if (signal.aborted) return { items: [], total: 0 };
-            await waitForRateLimit(signal);
-            if (signal.aborted) return { items: [], total: 0 };
 
             try {
                 const res = await fetch(url, { credentials: 'include', signal });
                 if (res.status === 429) {
-                    applyRateLimitBackoff(res, 1500, attempt);
-                    await waitForRateLimit(signal);
+                    await sleep(1200 * (attempt + 1) + Math.floor(Math.random() * 200), signal);
                     continue;
                 }
                 if (!res.ok) return { items: [], total: 0 };
@@ -460,33 +436,40 @@
         return { items: [], total: 0 };
     }
 
-    // Fetch likeCount & bookmarkCount with session auth (supports R-18) and shared 429 backoff
+    // Fetch likeCount & bookmarkCount using fast public edge (credentials: 'omit'),
+    // falling back to 'include' only if an artwork actually requires authentication
     async function fetchCountsForId(id, signal) {
         const cached = getCachedMetric(id);
         if (cached) return cached;
 
         const url = `/ajax/illust/${encodeURIComponent(id)}`;
+        let creds = 'omit';
 
         for (let attempt = 0; attempt < 3; attempt++) {
-            if (signal.aborted) return { likes: 0, bookmarks: 0 };
-            await waitForRateLimit(signal);
             if (signal.aborted) return { likes: 0, bookmarks: 0 };
 
             try {
                 const res = await fetch(url, {
-                    credentials: 'include',
+                    credentials: creds,
                     signal,
                     headers: { 'Accept': 'application/json' }
                 });
                 if (res.status === 429) {
-                    applyRateLimitBackoff(res, 1200, attempt);
-                    await waitForRateLimit(signal);
+                    await sleep(1000 * (attempt + 1) + Math.floor(Math.random() * 200), signal);
+                    continue;
+                }
+                if ((res.status === 401 || res.status === 403) && creds === 'omit') {
+                    creds = 'include';
                     continue;
                 }
                 if (!res.ok) return { likes: 0, bookmarks: 0 };
 
                 const json = await res.json();
                 if (json?.error || !json?.body || typeof json.body.likeCount !== 'number') {
+                    if (creds === 'omit') {
+                        creds = 'include';
+                        continue;
+                    }
                     return { likes: 0, bookmarks: 0 };
                 }
 
@@ -498,7 +481,7 @@
                 return counts;
             } catch {
                 if (signal.aborted) return { likes: 0, bookmarks: 0 };
-                await sleep(400, signal);
+                await sleep(350, signal);
             }
         }
         return { likes: 0, bookmarks: 0 };
@@ -758,6 +741,8 @@
         let lastUiUpdate = 0;
 
         let waiters = [];
+        let resolveProducersDone;
+        const producersDonePromise = new Promise(resolve => { resolveProducersDone = resolve; });
         const wakeConsumers = () => {
             if (!waiters.length) return;
             const list = waiters;
@@ -768,7 +753,10 @@
             if (producersDone || queueIdx < countQueue.length || signal.aborted) return resolve();
             waiters.push(resolve);
         });
-        signal.addEventListener('abort', wakeConsumers, { once: true });
+        signal.addEventListener('abort', () => {
+            resolveProducersDone();
+            wakeConsumers();
+        }, { once: true });
 
         const enqueueItems = (items) => {
             let added = 0;
@@ -825,8 +813,12 @@
             }
         }
 
-        // Consumer pool (populates likeCount & bookmarkCount concurrently while pages stream in)
-        async function countWorker() {
+        // Consumer pool: 6 workers while search is running (4 + 6 = 10 total in-flight),
+        // scaling immediately to 10 workers once search completes
+        async function countWorker(workerIdx) {
+            if (!producersDone && workerIdx >= COUNT_CONCURRENCY_DURING_SEARCH) {
+                await producersDonePromise;
+            }
             while (!signal.aborted) {
                 if (queueIdx >= countQueue.length) {
                     if (producersDone) break;
@@ -856,11 +848,12 @@
                 await Promise.all(workers);
             }
             producersDone = true;
+            resolveProducersDone();
             wakeConsumers();
         };
 
         const runConsumers = async () => {
-            const workers = Array.from({ length: COUNT_CONCURRENCY }, () => countWorker());
+            const workers = Array.from({ length: COUNT_CONCURRENCY }, (_, idx) => countWorker(idx));
             await Promise.all(workers);
         };
 
